@@ -12,13 +12,15 @@ from mia.analyzers.science_hallucination_analyzer import ScienceHallucinationAna
 from mia.analyzers.hnode_hallucination_analyzer import HNodeHallucinationAnalyzer
 from mia.analyzers.attnlink_analyzer import AttnLinkAnalyzer
 from mia.analyzers.tool_call_risk_analyzer import ToolCallRiskAnalyzer
-
+from mia.workers.jvp_probe_worker import JVPProbeWorker
+from mia.analyzers.lens_analyzer import LensAnalyzer
 
 def register_plugins():
     """Register MIA's workers and analyzers in ``PluginRegistry`` (vLLM plugin entry point)."""
     PluginRegistry.register_worker("capture_qk",       QKCaptureWorker)
     PluginRegistry.register_worker("steer",      SteerWorker)
     PluginRegistry.register_worker("capture_hs", HSCaptureWorker)
+    PluginRegistry.register_worker("jvp_probe",  JVPProbeWorker)
 
     PluginRegistry.register_analyzer("attnlink",              AttnLinkAnalyzer)
     PluginRegistry.register_analyzer("attn_tracker",          AttntrackerAnalyzer)
@@ -27,6 +29,7 @@ def register_plugins():
     PluginRegistry.register_analyzer("science_hallucination", ScienceHallucinationAnalyzer)
     PluginRegistry.register_analyzer("hnode_hallucination",   HNodeHallucinationAnalyzer)
     PluginRegistry.register_analyzer("tool_call_risk",        ToolCallRiskAnalyzer)
+    PluginRegistry.register_analyzer("lens",                  LensAnalyzer)
 
 __all__ = [
     "PluginRegistry",
@@ -42,5 +45,7 @@ __all__ = [
     "ScienceHallucinationAnalyzer",
     "HNodeHallucinationAnalyzer",
     "ToolCallRiskAnalyzer",
+    "JVPProbeWorker",
+    "LensAnalyzer",
     "register_plugins"
 ]
