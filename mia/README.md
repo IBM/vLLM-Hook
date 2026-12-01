@@ -69,6 +69,7 @@ mia/
 | `hidden_states_analyzer.py` | Loads captured hidden states and applies a reduction. |
 | `hnode_hallucination_analyzer.py` | Hallucination detection with the H-Node probe. |
 | `science_hallucination_analyzer.py` | Classifies captured hidden states with a trained probe to detect hallucination. |
+| `lens_analyzer.py` | Logit-lens and J-lens readouts of captured hidden states. |
 
 ### `workers/`
 
@@ -78,6 +79,7 @@ mia/
 | `qk_capture_worker.py` | Q/K capture (`capture_qk`): eager hooks and the CUDA-graph aperture path. |
 | `steer_worker.py` | Activation steering: eager hooks and the CUDA-graph buffer path. |
 | `_common.py` | Stateless helpers shared by the capture workers. |
+| `jvp_probe_worker.py` | J-lens fit (`jvp_probe`): eager hooks that perturb one layer and sum the last. |
 
 ### `utils/`
 
@@ -87,6 +89,7 @@ Helpers tied to a single use case, not shared engine code. New use-case helpers 
 |---|---|
 | `hnode/__init__.py` | H-Node hallucination detection: inference side for MIA. |
 | `hnode/score.py` | Numpy-only scorer for a trained H-Node probe. |
+| `lens/` | Logit lens and J-lens: checkpoint W_U/norm, directions, forward-only fit. |
 
 ### `core/`
 
