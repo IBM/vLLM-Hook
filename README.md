@@ -101,20 +101,42 @@ not supported and Q/K `score` capture requires TP = 1.
   ([sizing](docs/configs.md#sizing-the-capture-aperture-and-the-gpu-memory-it-costs)).
 - Gated models (Llama, Mistral) need `hf auth login`.
 
-### 1. Clone the repository
+### 1. Create an environment
+
+```bash
+conda create -n vllm-hook python=3.12 pip
+conda activate vllm-hook
+```
+
+MIA registers itself as a vLLM plugin, so every vLLM engine in the environment loads it: without
+`MIA_WORKER` it installs the hidden-state capture worker (and its 4 GiB GPU buffer) in every
+engine. Keep a dedicated environment; set `VLLM_PLUGINS=''` to run stock vLLM in it.
+
+### 2. Install: from PyPI or from a clone
+
+MIA is validated on **vLLM 0.32.0 with torch 2.13.0**.
+
+**From PyPI**: use this to build your own code on MIA. The package installs vLLM 0.32.0 as a dependency:
+
+```bash
+pip install vllm-hook
+pip uninstall -y torchcodec       # vLLM's audio/video decoder; MIA does not use it
+```
+
+The import name is `mia` (`from mia import MiaLLM`). The wheel ships the example configs and
+steering vectors (`mia.config_path(...)`), but **not** the demos, notebooks or tests. To run those,
+clone the repository next to your install and run them against it:
+
+```bash
+git clone --depth 1 https://github.com/IBM/vLLM-Hook.git
+python vLLM-Hook/examples/demo_hiddenstate.py
+```
+
+**From a clone**: use this to run the demos, notebooks and tests, or to develop MIA:
 
 ```bash
 git clone https://github.com/IBM/vLLM-Hook.git
 cd ./vLLM-Hook
-```
-
-### 2. Create an environment and install
-
-MIA is validated on **vLLM 0.32.0 with torch 2.13.0**:
-
-```bash
-conda create -n vllm-hook-mia python=3.12 pip
-conda activate vllm-hook-mia
 pip install -r requirement.txt    # vLLM 0.32.0, torch 2.13.0 and the other validated versions
 pip uninstall -y torchcodec       # vLLM's audio/video decoder; MIA does not use it
 pip install -e . --no-deps        # the plugin itself, from the repo root
@@ -123,18 +145,16 @@ pip install pytest                # for the check below
 
 Versions match [`requirement.txt`](requirement.txt). `pip check` flags the removed `torchcodec`; that is expected.
 
-MIA registers itself as a vLLM plugin, so every vLLM engine in this environment loads it: without
-`MIA_WORKER` it installs the hidden-state capture worker (and its 4 GiB GPU buffer) in every
-engine. Keep a dedicated environment; set `VLLM_PLUGINS=''` to run stock vLLM in it.
-
 ### 3. Check the install
 
-Needs a GPU — the use-case tests boot a real engine for each test model
+Needs a GPU. From a clone, the use-case tests boot a real engine for each test model
 ([`tests/README.md`](tests/README.md)):
 
 ```bash
 pytest tests/use_cases -m gpu
 ```
+
+From PyPI, run the [Quickstart](#-quickstart) below: it needs only the installed package.
 
 ---
 
