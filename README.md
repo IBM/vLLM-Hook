@@ -101,20 +101,42 @@ not supported and Q/K `score` capture requires TP = 1.
   ([sizing](docs/configs.md#sizing-the-capture-aperture-and-the-gpu-memory-it-costs)).
 - Gated models (Llama, Mistral) need `hf auth login`.
 
-### 1. Clone the repository
+### 1. Create an environment
+
+```bash
+conda create -n vllm-hook python=3.12 pip
+conda activate vllm-hook
+```
+
+MIA registers itself as a vLLM plugin, so every vLLM engine in the environment loads it: without
+`MIA_WORKER` it installs the hidden-state capture worker (and its 4 GiB GPU buffer) in every
+engine. Keep a dedicated environment; set `VLLM_PLUGINS=''` to run stock vLLM in it.
+
+### 2. Install: from PyPI or from a clone
+
+MIA is validated on **vLLM 0.32.0 with torch 2.13.0**.
+
+**From PyPI**: use this to build your own code on MIA. The package installs vLLM 0.32.0 as a dependency:
+
+```bash
+pip install vllm-hook
+pip uninstall -y torchcodec       # vLLM's audio/video decoder; MIA does not use it
+```
+
+The import name is `mia` (`from mia import MiaLLM`). The wheel ships the example configs and
+steering vectors (`mia.config_path(...)`), but **not** the demos, notebooks or tests. To run those,
+clone the repository next to your install and run them against it:
+
+```bash
+git clone --depth 1 https://github.com/IBM/vLLM-Hook.git
+python vLLM-Hook/examples/demo_hiddenstate.py
+```
+
+**From a clone**: use this to run the demos, notebooks and tests, or to develop MIA:
 
 ```bash
 git clone https://github.com/IBM/vLLM-Hook.git
 cd ./vLLM-Hook
-```
-
-### 2. Create an environment and install
-
-MIA is validated on **vLLM 0.32.0 with torch 2.13.0**:
-
-```bash
-conda create -n vllm-hook-mia python=3.12 pip
-conda activate vllm-hook-mia
 pip install -r requirement.txt    # vLLM 0.32.0, torch 2.13.0 and the other validated versions
 pip uninstall -y torchcodec       # vLLM's audio/video decoder; MIA does not use it
 pip install -e . --no-deps        # the plugin itself, from the repo root
@@ -123,24 +145,23 @@ pip install pytest                # for the check below
 
 Versions match [`requirement.txt`](requirement.txt). `pip check` flags the removed `torchcodec`; that is expected.
 
-MIA registers itself as a vLLM plugin, so every vLLM engine in this environment loads it: without
-`MIA_WORKER` it installs the hidden-state capture worker (and its 4 GiB GPU buffer) in every
-engine. Keep a dedicated environment; set `VLLM_PLUGINS=''` to run stock vLLM in it.
-
 ### 3. Check the install
 
-Needs a GPU — the use-case tests boot a real engine for each test model
+Needs a GPU. From a clone, the use-case tests boot a real engine for each test model
 ([`tests/README.md`](tests/README.md)):
 
 ```bash
 pytest tests/use_cases -m gpu
 ```
 
+From PyPI, run the [Quickstart](#-quickstart) below: it needs only the installed package.
+
 ---
 
 ## ⚡ Quickstart
 
-Run these from the repo root (the configs name repo-relative steering vectors).
+`mia.config_path(...)` finds the example configs and steering vectors whether MIA came from a
+clone or from `pip install vllm-hook`, so these run from any directory.
 
 **Capture hidden states, offline:**
 
@@ -150,14 +171,14 @@ import os
 
 from vllm import SamplingParams
 
-from mia import MiaLLM
+from mia import MiaLLM, config_path
 
 if __name__ == "__main__":
     mp.set_start_method("spawn", force=True)
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     llm = MiaLLM(model="Qwen/Qwen2-1.5B-Instruct", worker_name="capture_hs",
                  analyzer_name="hidden_states",
-                 config_file="model_configs/hidden_states/Qwen2-1.5B-Instruct.json",
+                 config_file=config_path("hidden_states/Qwen2-1.5B-Instruct.json"),
                  gpu_memory_utilization=0.7, max_model_len=2048)
     out = llm.generate("The capital of France is", SamplingParams(temperature=0.0, max_tokens=10))
     stats = llm.analyze(analyzer_spec={"reduce": "none"}, probes=out[0].probes)
@@ -174,13 +195,13 @@ import os
 
 from vllm import SamplingParams
 
-from mia import MiaLLM
+from mia import MiaLLM, config_path
 
 if __name__ == "__main__":
     mp.set_start_method("spawn", force=True)
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     llm = MiaLLM(model="microsoft/Phi-3-mini-4k-instruct", worker_name="steer",
-                 config_file="model_configs/activation_steer/Phi-3-mini-4k-instruct.json",
+                 config_file=config_path("activation_steer/Phi-3-mini-4k-instruct.json"),
                  gpu_memory_utilization=0.7, max_model_len=4096)
     steer = {"method": "add_vector", "coefficient": 10}   # overrides the config's steering keys
     sp = SamplingParams(temperature=0.0, max_tokens=100, extra_args={"steer": steer})
@@ -198,10 +219,10 @@ VLLM_WORKER_MULTIPROC_METHOD=spawn MIA_WORKER=hidden_states \
 ```
 
 ```python
-from mia import MiaClient
+from mia import MiaClient, config_path
 
 client = MiaClient(base_url="http://localhost:8770/v1", analyzer_name="hidden_states",
-                   config_file="model_configs/hidden_states/Qwen2-1.5B-Instruct.json")
+                   config_file=config_path("hidden_states/Qwen2-1.5B-Instruct.json"))
 client.generate(messages=[{"role": "user", "content": "The capital of France is"}],
                 model="Qwen/Qwen2-1.5B-Instruct", max_tokens=10, temperature=0.0)
 stats = client.analyze(analyzer_spec={"reduce": "none"})
