@@ -1,6 +1,8 @@
 # 🪝 vLLM-Hook MIA
 *A modular plugin library for vLLM.*
 
+📄 [Preprint] [2026-11] [**vLLM Hook** v1: A Plug-in for Programming Model Internals on vLLM](https://arxiv.org/abs/2603.06588v2)
+
 📄 [Preprint] [2026-10] [**MIA**: Runtime-Reconfigurable Access to Model Internals in LLM Inference Engines](./docs/MIA_Arxiv_.pdf)
 
 📄 [Preprint] [2026-02] [**vLLM Hook** v0: A Plug-in for Programming Model Internals on vLLM](https://arxiv.org/abs/2603.06588v1)
