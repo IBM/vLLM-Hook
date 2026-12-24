@@ -287,9 +287,9 @@ class SteerWorker:
         data = self._vector_cache.get(vector_path)
         if data is None:
             raw = _load_steering_vector(vector_path)
-            data = {"dir": torch.tensor(raw["dir"])}
+            data = {"dir": torch.as_tensor(raw["dir"]).reshape(-1)} 
             if "avg_proj" in raw:
-                data["avg_proj"] = torch.as_tensor(raw["avg_proj"])
+                data["avg_proj"] = torch.as_tensor(raw["avg_proj"]).reshape(())
             self._vector_cache[vector_path] = data
         return data
 
