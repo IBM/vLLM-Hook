@@ -44,8 +44,13 @@ from torch import nn
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.sequence import IntermediateTensors
-from vllm.forward_context import get_forward_context
-from vllm_hook_plugins.workers._common import get_query_metadata  # pyright: ignore[reportMissingImports]
+from vllm_hook_plugins.protocols._recurrent_common import (  # pyright: ignore[reportMissingImports]
+    LatentPrediction,
+    apply_decode_exit_mask,
+    compute_exit_record,
+    get_allow_exit,
+    resolve_fixed_decode_steps,
+)
 from vllm_hook_plugins.protocols.recurrent_policy import (  # pyright: ignore[reportMissingImports]
     Readout,
     RecurrentAdapterCapabilities,
@@ -71,13 +76,6 @@ RAVEN_RECURRENT_CAPABILITIES = RecurrentAdapterCapabilities(
         }
     )
 )
-
-class LatentPrediction(NamedTuple):
-    """vLLM Raven output projected from an intermediate recurrent latent."""
-
-    logits: torch.Tensor
-    hidden_states: torch.Tensor
-
 
 class AdaptiveRavenDecoderLayer(RavenDecoderLayer):
     """``RavenDecoderLayer`` that runs the MLP on active tokens only.
@@ -127,6 +125,12 @@ class AdaptiveRavenModel(RavenModel):
             recur_dict,
             capabilities=RAVEN_RECURRENT_CAPABILITIES,
         )
+        self.fixed_decode_steps = resolve_fixed_decode_steps(
+            getattr(self.controller.cfg, "fixed_decode_steps", None),
+            max_steps=int(self.config.mean_recurrence),
+            policy_enabled=self.controller.policy.enabled,
+            cap_name="mean_recurrence",
+        )
         # Sidecar for lm-eval / Pareto: one compute record per forward.
         self._exit_depth_samples: list[dict] = []
 
@@ -167,8 +171,14 @@ class AdaptiveRavenModel(RavenModel):
         latents: torch.Tensor,
         *,
         freqs_cis: torch.Tensor,
+        row_mask: Optional[torch.Tensor] = None,
     ) -> LatentPrediction:
-        """Project an intermediate latent through Raven's exact vLLM tail."""
+        """Project an intermediate latent through Raven's exact vLLM tail.
+
+        Coda attention always runs on the full packed batch. ``row_mask`` then
+        selects the rows that receive the LM head, so mixed prefill/decode
+        forwards can score decode tokens without projecting every prompt row.
+        """
         had_sequence_dim = latents.ndim == 3
         if had_sequence_dim:
             if latents.shape[1] != 1:
@@ -178,6 +188,14 @@ class AdaptiveRavenModel(RavenModel):
             latents = latents.squeeze(1)
 
         hidden_states = self.hidden_from_latents(latents, freqs_cis)
+        if row_mask is not None:
+            row_mask = row_mask.reshape(-1).to(dtype=torch.bool, device=hidden_states.device)
+            if row_mask.numel() != hidden_states.shape[0]:
+                raise ValueError(
+                    "row_mask length must match latent rows: "
+                    f"{row_mask.numel()} vs {hidden_states.shape[0]}"
+                )
+            hidden_states = hidden_states[row_mask]
         logits = self._compute_logits(hidden_states)  # pyright: ignore[reportOptionalCall]
         if logits is None:
             raise RuntimeError("vLLM logits processor returned no logits")
@@ -207,60 +225,6 @@ class AdaptiveRavenModel(RavenModel):
     def pop_trajectory_samples(self) -> list[dict]:
         return self.controller.pop_trajectory_samples()
 
-    @staticmethod
-    def _get_allow_exit(num_tokens: int, device: torch.device) -> torch.Tensor:
-        """Return an exact per-row decode mask, with conservative fallbacks."""
-        allow_exit = torch.zeros(num_tokens, dtype=torch.bool, device=device)
-        try:
-            forward_context = get_forward_context()
-        except AssertionError:
-            return allow_exit
-        attn_metadata = getattr(forward_context, "attn_metadata", None)
-        if attn_metadata is None:
-            return allow_exit
-
-        qsl, _ = get_query_metadata(attn_metadata)
-        if qsl is None:
-            return allow_exit
-
-        # Current vLLM metadata marks chunked-prefill requests explicitly. Walk
-        # hybrid-attention dictionaries to find the same field when present.
-        metadata_entries = (
-            attn_metadata.values() if isinstance(attn_metadata, dict) else (attn_metadata,)
-        )
-        is_prefilling = None
-        for entry in metadata_entries:
-            is_prefilling = getattr(entry, "is_prefilling", None)
-            if is_prefilling is not None:
-                break
-
-        boundaries = [int(value) for value in qsl.detach().cpu().tolist()]
-        if (
-            len(boundaries) < 2
-            or boundaries[0] != 0
-            or boundaries[-1] > num_tokens
-            or any(left > right for left, right in zip(boundaries, boundaries[1:]))
-        ):
-            return allow_exit
-
-        prefill_flags = None
-        if is_prefilling is not None:
-            prefill_flags = [
-                bool(value) for value in is_prefilling.detach().cpu().tolist()
-            ]
-            if len(prefill_flags) != len(boundaries) - 1:
-                return allow_exit
-
-        for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
-            # Older metadata has no explicit phase flag. A multi-token query is
-            # definitely prefill; a one-token query is treated as decode.
-            is_prefill = (
-                prefill_flags[i] if prefill_flags is not None else end - start > 1
-            )
-            if not is_prefill:
-                allow_exit[start:end] = True
-        return allow_exit
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -286,7 +250,7 @@ class AdaptiveRavenModel(RavenModel):
         hidden_states = self.initialize_state(input_embeds)
         num_tokens = hidden_states.shape[0]
         active = self.controller.reset(num_tokens, hidden_states.device)
-        allow_exit = self._get_allow_exit(num_tokens, hidden_states.device)
+        allow_exit = get_allow_exit(num_tokens, hidden_states.device)
 
         core_start = self.config.n_layers_in_prelude
         steps_run = 0
@@ -321,14 +285,24 @@ class AdaptiveRavenModel(RavenModel):
                 prediction_inputs={"freqs_cis": freqs_cis},
                 phase_mask=allow_exit,
             )
-            # Only allow exit for tokens during decode
-            decision.exit_mask &= allow_exit.unsqueeze(1)
+            # Matched-prefill fixed baseline: prompt rows continue to the full
+            # recurrence cap while decode rows stop at one constant budget.
+            # This isolates decode allocation from prompt-processing depth.
+            apply_decode_exit_mask(
+                decision,
+                allow_exit,
+                step=recurrent_step,
+                fixed_decode_steps=self.fixed_decode_steps,
+            )
             hidden_states = self.controller.steer(h, decision)  # no-op in Stage 1
             active = self.controller.apply(decision, recurrent_step)
             steps_run = recurrent_step + 1
 
             if not active.any():
                 break  # all tokens converged; skip remaining recurrence
+
+        # Metric tensors are only needed across steps of this forward.
+        self.controller.finish_forward()
 
         # Diagnostics for demos, benchmarks, etc. (flattened [T]; mirrors HF adapter fields).
         self.last_exit_iteration = self.controller.exit_iteration
@@ -338,7 +312,7 @@ class AdaptiveRavenModel(RavenModel):
         exits = self.controller.exit_iteration
         if exits is not None:
             self._exit_depth_samples.append(
-                self._compute_record(
+                compute_exit_record(
                     exits,
                     allow_exit,
                     mlp_token_steps,
@@ -350,53 +324,6 @@ class AdaptiveRavenModel(RavenModel):
             )
 
         return self.hidden_from_latents(hidden_states, freqs_cis)
-
-    @staticmethod
-    def _compute_record(
-        exit_iteration: torch.Tensor,
-        allow_exit: torch.Tensor,
-        mlp_token_steps: torch.Tensor,
-        *,
-        num_tokens: int,
-        steps_run: int,
-        max_steps: int,
-        core_layers: int,
-    ) -> dict:
-        """Summarize one forward's recurrence cost, keeping decode rows separate.
-
-        Prefill rows can never exit, so mixing them into a single mean hides the
-        real decode-time savings. Everything is reduced on GPU and moved in one
-        transfer.
-        """
-        depths = exit_iteration.to(dtype=torch.long)
-        depths = torch.where(depths < 0, torch.full_like(depths, max_steps - 1), depths) + 1
-        decode = allow_exit.to(dtype=torch.bool)
-        sentinel_high = torch.where(decode, depths, torch.full_like(depths, max_steps))
-        sentinel_low = torch.where(decode, depths, torch.zeros_like(depths))
-        reduced = torch.stack(
-            [
-                depths.sum(),
-                (depths * decode.to(dtype=depths.dtype)).sum(),
-                decode.sum(),
-                mlp_token_steps.to(dtype=depths.dtype),
-                sentinel_high.min(),
-                sentinel_low.max(),
-            ]
-        ).tolist()
-        depth_sum, decode_depth_sum, n_decode, mlp_steps, decode_min, decode_max = reduced
-        return {
-            "n_tokens": int(num_tokens),
-            "n_decode_tokens": int(n_decode),
-            "steps_run": int(steps_run),
-            "max_steps": int(max_steps),
-            "depth_sum": int(depth_sum),
-            "decode_depth_sum": int(decode_depth_sum),
-            "decode_min_depth": int(decode_min) if n_decode else None,
-            "decode_max_depth": int(decode_max) if n_decode else None,
-            # Attention always runs on every row; only the MLP is skipped.
-            "attn_token_steps": int(num_tokens) * int(steps_run) * core_layers,
-            "mlp_token_steps": int(mlp_steps) * core_layers,
-        }
 
 
 class AdaptiveRavenForvLLM(RavenForvLLM):

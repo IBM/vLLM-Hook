@@ -1,4 +1,4 @@
-"""lm-eval HFLM wrapper for AdaptiveRaven (fixed depth + contraction exit).
+"""lm-eval HFLM wrapper for AdaptiveRaven (fixed depth + contraction / Huginn baseline).
 
 Registers model name ``adaptive_raven`` for use with ``lm_eval`` / ``run_lm_eval.py``.
 
@@ -115,6 +115,8 @@ class AdaptiveRavenLM(HFLM):
         self._slice_decode = _as_bool(slice_decode, True)
         self._proto = None
         self._max_steps_runtime: Optional[int] = None
+        # HFLM.max_gen_toks is a hardcoded 256 and ignores the constructor arg.
+        self._max_gen_toks = int(kwargs.get("max_gen_toks", 256) or 256)
         # Running stats for efficiency axis (quality comes from lm_eval).
         self.exit_depth_samples: List[float] = []
 
@@ -128,13 +130,18 @@ class AdaptiveRavenLM(HFLM):
         self._install_exit_probe()
         eval_logger.info(
             "AdaptiveRavenLM ready: rho=%s min_steps=%s num_steps=%s baseline=%s "
-            "mean_recurrence=%s",
+            "mean_recurrence=%s max_gen_toks=%s",
             self._rho,
             self._min_steps,
             self._num_steps,
             self._baseline,
             getattr(self.config, "mean_recurrence", None),
+            self._max_gen_toks,
         )
+
+    @property
+    def max_gen_toks(self) -> int:
+        return self._max_gen_toks
 
     def _create_model(
         self,
@@ -161,6 +168,18 @@ class AdaptiveRavenLM(HFLM):
             )
 
         model_kwargs = dict(kwargs) if kwargs else {}
+        # lm-eval HFLM forwards harness knobs into _create_model; Raven's
+        # from_pretrained only accepts model/config kwargs.
+        for key in (
+            "max_gen_toks",
+            "max_length",
+            "batch_size",
+            "max_batch_size",
+            "add_bos_token",
+            "prefix_token_id",
+            "logit_bias",
+        ):
+            model_kwargs.pop(key, None)
         model_kwargs.update(
             self._get_accelerate_args(
                 parallelize=parallelize,

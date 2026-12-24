@@ -59,6 +59,8 @@ class RecurrentDepthWorker:
         self._cached_direction: Optional[Tensor] = None
         self._forward_index = -1
         self._trajectory_samples: list[dict[str, Any]] = []
+        self._trajectory_buffer: list[dict[str, Any]] = []
+        self._trajectory_phase_mask: Optional[Tensor] = None
 
     @staticmethod
     def _build_w_margin(model, cfg: RecurrentDepthConfig) -> Tensor:
@@ -75,19 +77,26 @@ class RecurrentDepthWorker:
             )
         return (W_U[r_ids].mean(0) - W_U[a_ids].mean(0)).detach().clone()
 
-    def reset(self):
+    def release_forward_state(self) -> None:
+        """Drop tensors kept only across recurrence steps of one forward."""
         self._prev_logprobs = None
         self._prev_entropy = None
         self._prev_top1 = None
         self._top1_stability = None
         self._prev_delta_vector = None
         self._cached_direction = None
+
+    def reset(self):
+        self.release_forward_state()
         self._forward_index += 1
 
     def reset_trajectory_samples(self) -> None:
         self._trajectory_samples.clear()
+        self._trajectory_buffer.clear()
+        self._trajectory_phase_mask = None
 
     def pop_trajectory_samples(self) -> list[dict[str, Any]]:
+        self.flush_trajectory()
         samples = list(self._trajectory_samples)
         self._trajectory_samples.clear()
         return samples
@@ -109,6 +118,7 @@ class RecurrentDepthWorker:
         self,
         latents: Tensor,
         aux_inputs: dict,
+        row_mask: Optional[Tensor] = None,
     ) -> dict[str, Tensor]:
         """Compute output-space summaries from one shared coda/head projection."""
         predict_from_latents = getattr(self.model, "predict_from_latents", None)
@@ -117,15 +127,24 @@ class RecurrentDepthWorker:
                 "prediction metrics require model.predict_from_latents "
                 "(adapter responsibility)"
             )
-        out = predict_from_latents(latents, **aux_inputs)
+        predict_kwargs = dict(aux_inputs)
+        if row_mask is not None:
+            predict_kwargs["row_mask"] = row_mask
+        out = predict_from_latents(latents, **predict_kwargs)
         logits = out.logits.float()
         if logits.ndim == 2 and latents.ndim == 3 and latents.shape[1] == 1:
             logits = logits.unsqueeze(1)
-        if logits.shape[:-1] != latents.shape[:-1]:
+        expected_rows = (
+            latents.shape[:-1]
+            if row_mask is None
+            else (int(row_mask.reshape(-1).sum().item()),)
+            + tuple(latents.shape[1:-1])
+        )
+        if logits.shape[:-1] != expected_rows:
             raise ValueError(
                 "predict_from_latents logits must align with latent rows: "
-                f"got logits {tuple(logits.shape)} and latents "
-                f"{tuple(latents.shape)}"
+                f"got logits {tuple(logits.shape)} and expected rows "
+                f"{expected_rows}"
             )
         if logits.shape[-1] < 2:
             raise ValueError("prediction metrics require at least two logits")
@@ -135,8 +154,11 @@ class RecurrentDepthWorker:
         entropy = -(probs * logprobs).sum(dim=-1)
         top_values, top_tokens = logits.topk(2, dim=-1)
         top1 = top_tokens[..., 0]
+        top2 = top_tokens[..., 1]
         confidence = probs.gather(-1, top1.unsqueeze(-1)).squeeze(-1)
-        margin = top_values[..., 0] - top_values[..., 1]
+        top2_prob = probs.gather(-1, top2.unsqueeze(-1)).squeeze(-1)
+        logit_margin = top_values[..., 0] - top_values[..., 1]
+        prob_margin = confidence - top2_prob
 
         if self._prev_logprobs is None:
             kl = torch.zeros_like(entropy)
@@ -168,7 +190,9 @@ class RecurrentDepthWorker:
             "entropy": entropy,
             "entropy_delta": entropy_delta,
             "top1_confidence": confidence,
-            "logit_margin": margin,
+            "top2_prob": top2_prob,
+            "prob_margin": prob_margin,
+            "logit_margin": logit_margin,
             "top1_token": top1,
             "top1_stability": stability,
             "predictive_kl": kl,
@@ -184,67 +208,128 @@ class RecurrentDepthWorker:
         flat = value.detach().reshape(-1)
         return flat
 
-    def _record_trajectory(
+    def _buffer_trajectory(
         self,
         step: int,
         metrics: dict[str, Tensor],
         valid_metrics: dict[str, Tensor],
         phase_mask: Optional[Tensor],
     ) -> None:
-        """Append flat per-token rows for offline parquet logging.
-
-        Decode rows are the useful signal for adaptive-exit calibration, so when
-        a phase mask is present we only keep decode tokens. Invalid metrics are
-        stored as NaN (or -1 for integer token ids) instead of parallel bool maps.
-        """
-        flat_metrics = {
-            name: self._flat_metric_values(value).float().cpu()
-            for name, value in metrics.items()
-            if name != "top1_token"
-        }
-        if "top1_token" in metrics:
-            flat_metrics["top1_token"] = self._flat_metric_values(
-                metrics["top1_token"]
-            ).long().cpu()
-
-        n_tokens = next(iter(flat_metrics.values())).numel()
-        if phase_mask is None:
-            keep = torch.ones(n_tokens, dtype=torch.bool)
-            is_decode = keep
-        else:
-            is_decode = self._flat_metric_values(phase_mask).bool().cpu()
-            if is_decode.numel() != n_tokens:
-                raise ValueError(
-                    "phase_mask length must match metric rows: "
-                    f"{is_decode.numel()} vs {n_tokens}"
-                )
-            keep = is_decode
-            if not bool(keep.any()):
-                return
-
-        flat_valid = {
-            name: self._flat_metric_values(mask).bool().cpu()
-            for name, mask in valid_metrics.items()
-        }
-        token_indices = keep.nonzero(as_tuple=False).view(-1).tolist()
-        has_prediction = "entropy" in flat_metrics
-        for token_index in token_indices:
-            row: dict[str, Any] = {
+        """Keep one step of GPU metrics until the forward can be flushed."""
+        self._trajectory_phase_mask = (
+            None if phase_mask is None else phase_mask.detach()
+        )
+        self._trajectory_buffer.append(
+            {
                 "forward_index": int(self._forward_index),
                 "iteration": int(step),
-                "token_index": int(token_index),
-                "is_decode": bool(is_decode[token_index].item()),
-                "has_prediction_metrics": has_prediction,
+                "metrics": {
+                    name: value.detach()
+                    for name, value in metrics.items()
+                },
+                "valid_metrics": {
+                    name: mask.detach()
+                    for name, mask in valid_metrics.items()
+                },
+                "phase_mask": None if phase_mask is None else phase_mask.detach(),
             }
-            for name, values in flat_metrics.items():
-                valid = flat_valid.get(name)
-                ok = True if valid is None else bool(valid[token_index].item())
-                if not ok:
-                    row[name] = None if name != "top1_token" else -1
-                    continue
-                item = values[token_index].item()
-                row[name] = int(item) if name == "top1_token" else float(item)
-            self._trajectory_samples.append(row)
+        )
+
+    def flush_trajectory(
+        self,
+        exit_iteration: Optional[Tensor] = None,
+    ) -> None:
+        """Write buffered decode rows after the forward has finished.
+
+        Prefill rows stay out of the log. When ``exit_iteration`` is present,
+        rows after a decode token's exit step are dropped so mixed forwards
+        cannot extend a token past its decode cap.
+        """
+        if not self._trajectory_buffer:
+            return
+
+        exits = None
+        if exit_iteration is not None:
+            exits = exit_iteration.detach().reshape(-1).to(dtype=torch.long)
+
+        for entry in self._trajectory_buffer:
+            metrics = entry["metrics"]
+            valid_metrics = entry["valid_metrics"]
+            phase_mask = entry["phase_mask"]
+            flat_metrics = {
+                name: self._flat_metric_values(value).float().cpu()
+                for name, value in metrics.items()
+                if name != "top1_token"
+            }
+            if "top1_token" in metrics:
+                flat_metrics["top1_token"] = self._flat_metric_values(
+                    metrics["top1_token"]
+                ).long().cpu()
+
+            n_tokens = next(iter(flat_metrics.values())).numel()
+            if phase_mask is None:
+                keep = torch.ones(n_tokens, dtype=torch.bool)
+                is_decode = keep
+            else:
+                is_decode = self._flat_metric_values(phase_mask).bool().cpu()
+                if is_decode.numel() != n_tokens:
+                    raise ValueError(
+                        "phase_mask length must match metric rows: "
+                        f"{is_decode.numel()} vs {n_tokens}"
+                    )
+                keep = is_decode.clone()
+
+            if exits is not None:
+                if exits.numel() != n_tokens:
+                    raise ValueError(
+                        "exit_iteration length must match metric rows: "
+                        f"{exits.numel()} vs {n_tokens}"
+                    )
+                step = int(entry["iteration"])
+                still_live = (exits < 0) | (step <= exits)
+                keep = keep & still_live.cpu()
+
+            if not bool(keep.any()):
+                continue
+
+            flat_valid = {
+                name: self._flat_metric_values(mask).bool().cpu()
+                for name, mask in valid_metrics.items()
+            }
+            token_indices = keep.nonzero(as_tuple=False).view(-1).tolist()
+            has_prediction = "entropy" in flat_metrics
+            for token_index in token_indices:
+                row: dict[str, Any] = {
+                    "forward_index": int(entry["forward_index"]),
+                    "iteration": int(entry["iteration"]),
+                    "token_index": int(token_index),
+                    "is_decode": bool(is_decode[token_index].item()),
+                    "has_prediction_metrics": has_prediction,
+                }
+                for name, values in flat_metrics.items():
+                    valid = flat_valid.get(name)
+                    ok = True if valid is None else bool(valid[token_index].item())
+                    if not ok:
+                        row[name] = None if name != "top1_token" else -1
+                        continue
+                    item = values[token_index].item()
+                    row[name] = int(item) if name == "top1_token" else float(item)
+                self._trajectory_samples.append(row)
+
+        self._trajectory_buffer.clear()
+        self._trajectory_phase_mask = None
+
+    @staticmethod
+    def _scatter_decode_metric(
+        values: Tensor,
+        row_mask: Tensor,
+        fill_value: float | int,
+    ) -> Tensor:
+        """Place decode-only metric rows back onto the packed ``[B, S]`` layout."""
+        flat_mask = row_mask.reshape(-1).to(dtype=torch.bool, device=values.device)
+        out = values.new_full(flat_mask.shape, fill_value)
+        out[flat_mask] = values.reshape(-1)
+        return out.view(*row_mask.shape)
 
     # ---------------- assemble ConvergenceState for analyzer ----------------
 
@@ -300,30 +385,52 @@ class RecurrentDepthWorker:
             valid_metrics["safety_margin"] = valid
 
         prediction_requested = self.cfg.needs_prediction_metrics()
-        # vLLM's logits processor may select only sampled rows during prefill.
-        # Until adapters provide an explicit logits-to-latent row map, compute
-        # output-space metrics only when every flattened row is decode.
-        prediction_rows_aligned = (
-            phase_mask is None or bool(phase_mask.all())
-        )
-        if prediction_requested and prediction_rows_aligned:
+        # Mid-loop projection calls compute_logits directly. Raven still runs
+        # coda attention on the full packed batch; the LM head can then score
+        # only the decode rows selected by phase_mask.
+        decode_mask = None if phase_mask is None else phase_mask.to(dtype=torch.bool)
+        has_decode_rows = decode_mask is None or bool(decode_mask.any())
+        if aux_inputs is not None and "native_gate" in aux_inputs:
+            native_gate = aux_inputs["native_gate"].reshape(x.shape[0], -1)
+            if native_gate.shape != x.shape[:-1]:
+                raise ValueError(
+                    "native_gate must align with recurrent rows: "
+                    f"got {tuple(aux_inputs['native_gate'].shape)} for "
+                    f"{tuple(x.shape[:-1])} metric rows"
+                )
+            metrics["native_gate"] = native_gate.to(dtype=x.dtype)
+            valid_metrics["native_gate"] = valid
+
+        if prediction_requested and has_decode_rows:
             if aux_inputs is None:
                 raise ValueError(
                     "prediction metrics require adapter prediction inputs"
                 )
             had_previous_prediction = self._prev_logprobs is not None
-            prediction_metrics = self.compute_prediction_metrics(x, aux_inputs)
+            row_mask = None if decode_mask is None else decode_mask.reshape(-1)
+            prediction_metrics = self.compute_prediction_metrics(
+                x,
+                aux_inputs,
+                row_mask=row_mask,
+            )
+            if decode_mask is not None:
+                prediction_metrics = {
+                    name: self._scatter_decode_metric(
+                        value,
+                        decode_mask,
+                        -1 if name == "top1_token" else 0,
+                    )
+                    for name, value in prediction_metrics.items()
+                }
             metrics.update(prediction_metrics)
+            prediction_valid = valid if decode_mask is None else decode_mask
             for name in prediction_metrics:
-                valid_metrics[name] = valid
+                valid_metrics[name] = prediction_valid
             for name in ("entropy_delta", "predictive_kl"):
-                valid_metrics[name] = torch.full_like(
-                    valid,
-                    had_previous_prediction,
-                )
+                valid_metrics[name] = prediction_valid & had_previous_prediction
 
         if self.cfg.capture_trajectory:
-            self._record_trajectory(
+            self._buffer_trajectory(
                 step,
                 metrics,
                 valid_metrics,

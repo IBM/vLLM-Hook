@@ -24,6 +24,10 @@ __all__ = [
     "register_adaptive_raven",
     "AdaptiveRavenForvLLM",
     "AdaptiveRavenModel",
+    "ADAPTIVE_OURO_ARCH",
+    "register_adaptive_ouro",
+    "AdaptiveOuroForvLLM",
+    "AdaptiveOuroModel",
 ]
 
 _HF_ATTRS = frozenset(
@@ -44,6 +48,10 @@ _VLLM_ATTRS = frozenset(
         "register_adaptive_raven",
         "AdaptiveRavenForvLLM",
         "AdaptiveRavenModel",
+        "ADAPTIVE_OURO_ARCH",
+        "register_adaptive_ouro",
+        "AdaptiveOuroForvLLM",
+        "AdaptiveOuroModel",
     }
 )
 

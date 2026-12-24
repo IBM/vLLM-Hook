@@ -25,6 +25,7 @@ from vllm_hook_plugins.protocols.recurrent_depth import (
 )
 from vllm_hook_plugins.protocols.recurrent_config import (
     RecurrentDepthConfig,
+    adaptive_vllm_hf_overrides,
     build_recurrent_stack,
     load_cls,
 )
@@ -48,7 +49,8 @@ def register_plugins():
     PluginRegistry.register_analyzer("token_highlighter", HighlighterAnalyzer)
     # Recurrent depth runs in-process inside the recurrence loop (not a
     # WorkerExtension mixin). Analyzer registered for discovery only.
-    # Call `model_adapters.vllm.register_adaptive_raven` for adaptive Raven vLLM plugin registration.
+    # Call `model_adapters.vllm.register_adaptive_raven` or
+    # `register_adaptive_ouro` before loading an adaptive OOT executor.
     PluginRegistry.register_analyzer("recurrent_depth",       RecurrentConvergenceAnalyzer)
 
 __all__ = [
@@ -68,6 +70,7 @@ __all__ = [
     "RecurrentConvergenceAnalyzer",
     "RecurrentDepthProtocol",
     "RecurrentDepthConfig",
+    "adaptive_vllm_hf_overrides",
     "build_recurrent_stack",
     "load_cls",
     "RecurrentStepController",

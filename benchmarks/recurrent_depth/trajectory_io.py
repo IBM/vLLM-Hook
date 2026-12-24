@@ -32,13 +32,20 @@ PREDICTION_COLUMNS: tuple[str, ...] = (
     "entropy",
     "entropy_delta",
     "top1_confidence",
+    "top2_prob",
     "logit_margin",
     "top1_token",
     "top1_stability",
     "predictive_kl",
 )
 
-ALL_METRIC_COLUMNS: tuple[str, ...] = LATENT_COLUMNS + PREDICTION_COLUMNS
+# Adapter-supplied scores that are not LM-head prediction metrics.
+# Raven rows leave this empty; Ouro writes the Q-exit CDF.
+GATE_COLUMNS: tuple[str, ...] = (
+    "native_gate",
+)
+
+ALL_METRIC_COLUMNS: tuple[str, ...] = LATENT_COLUMNS + PREDICTION_COLUMNS + GATE_COLUMNS
 
 
 def summarize_trajectory_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:

@@ -115,9 +115,14 @@ class RecurrentStepController:
 
     def reset(self, num_tokens: int, device: torch.device) -> Tensor:
         """Begin a new forward pass; return the initial ``[T]`` active mask."""
+        self._flush_trajectory()
         self.worker.reset()
         self.ctrl = ExitController(num_tokens, 1, device)
         return self.ctrl.active.squeeze(1)
+
+    def finish_forward(self) -> None:
+        """Release per-forward metric tensors once the recurrence loop ends."""
+        self.worker.release_forward_state()
 
     # ------------------------------------------------------------------ #
     # End-of-step protocol call
@@ -152,7 +157,13 @@ class RecurrentStepController:
         self.worker.reset_trajectory_samples()
 
     def pop_trajectory_samples(self) -> list[dict[str, Any]]:
+        self._flush_trajectory()
         return self.worker.pop_trajectory_samples()
+
+    def _flush_trajectory(self) -> None:
+        """Materialize the previous forward's buffered decode rows."""
+        exits = None if self.ctrl is None else self.ctrl.exit_iteration
+        self.worker.flush_trajectory(exits)
 
     def apply(self, decision: AnalyzerDecision, recurrent_step: int) -> Tensor:
         """Record exits and return the updated ``[T]`` active mask."""

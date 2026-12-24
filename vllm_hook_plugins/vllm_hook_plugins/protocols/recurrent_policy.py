@@ -44,7 +44,7 @@ READOUT_METRICS: dict[Readout, tuple[str, Literal["lt", "ge"]]] = {
     Readout.ENTROPY: ("entropy", "lt"),
     Readout.ENTROPY_DELTA: ("entropy_delta", "lt"),
     Readout.CONFIDENCE: ("top1_confidence", "ge"),
-    Readout.MARGIN: ("logit_margin", "ge"),
+    Readout.MARGIN: ("prob_margin", "ge"),
     Readout.TOP1_STABILITY: ("top1_stability", "ge"),
     Readout.PREDICTIVE_KL: ("predictive_kl", "lt"),
     Readout.NATIVE_GATE: ("native_gate", "ge"),
@@ -53,6 +53,9 @@ READOUT_METRICS: dict[Readout, tuple[str, Literal["lt", "ge"]]] = {
 # Derived contraction readout: relative remaining path length under a geometric
 # bound. Mirrors RecurrentConvergenceAnalyzer._contraction_hit.
 CONTRACTION_COLUMN = "contraction_rel_remaining"
+# Probability-scale top-2 gap. Existing trajectories store the two probabilities,
+# so offline replay can rebuild this without a new capture.
+MARGIN_COLUMN = "prob_margin"
 
 def readout_column(readout: Readout) -> str:
     if readout is Readout.CONTRACTION:

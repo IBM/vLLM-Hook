@@ -62,7 +62,8 @@ from vllm_hook_plugins.protocols.recurrent_policy import (  # pyright: ignore[re
     StoppingPolicyConfig,
     readout_column,
     readout_direction,
-    CONTRACTION_COLUMN
+    CONTRACTION_COLUMN,
+    MARGIN_COLUMN,
 )
 
 TRAJECTORY_KEYS = ("forward_index", "token_index")
@@ -114,7 +115,10 @@ def load_trajectory(paths: Sequence[Path]) -> pd.DataFrame:
 
 
 def to_arrays(frame: pd.DataFrame) -> Tuple[Dict[str, np.ndarray], int]:
-    """Pivot to ``{metric: [n_tokens, n_iterations]}`` float arrays (NaN = invalid)."""
+    """Pivot to ``{metric: [n_tokens, n_iterations]}`` float32 arrays (NaN = invalid).
+
+    Live exit compares fp32 metrics, so replay keeps the same dtype.
+    """
     if frame.empty:
         raise SystemExit("trajectory contains no decode rows")
     n_iter = int(frame["iteration"].max()) + 1  # pyright: ignore[reportArgumentType]
@@ -129,8 +133,13 @@ def to_arrays(frame: pd.DataFrame) -> Tuple[Dict[str, np.ndarray], int]:
         pivot = frame.pivot_table(
             index=keys, columns="iteration", values=column, aggfunc="last"
         ).reindex(columns=range(n_iter))
-        arrays[column] = pivot.to_numpy(dtype=float)
+        arrays[column] = pivot.to_numpy(dtype=np.float32)
     arrays[CONTRACTION_COLUMN] = _contraction_array(arrays)
+    if "top1_confidence" in arrays and "top2_prob" in arrays:
+        arrays[MARGIN_COLUMN] = (
+            arrays["top1_confidence"].astype(np.float32, copy=False)
+            - arrays["top2_prob"].astype(np.float32, copy=False)
+        )
     return arrays, n_iter
 
 
@@ -141,12 +150,12 @@ def _contraction_array(arrays: Dict[str, np.ndarray]) -> np.ndarray:
     previous = np.full_like(delta, np.nan)
     previous[:, 1:] = delta[:, :-1]
     with np.errstate(divide="ignore", invalid="ignore"):
-        r_hat = delta / np.clip(previous, 1e-9, None)
-        r_safe = np.clip(r_hat, None, 0.999)
-        remaining = delta * r_safe / (1.0 - r_safe) # Assuming constant geometric contraction rate
-        relative = remaining / np.clip(h_norm, 1e-9, None)
+        r_hat = delta / np.clip(previous, np.float32(1e-9), None)
+        r_safe = np.clip(r_hat, None, np.float32(0.999))
+        remaining = delta * r_safe / (np.float32(1.0) - r_safe) # Assuming constant geometric contraction rate
+        relative = remaining / np.clip(h_norm, np.float32(1e-9), None)
     # Non-converging steps must never satisfy a contraction threshold.
-    return np.where(r_hat < 1.0, relative, np.inf)
+    return np.where(r_hat < np.float32(1.0), relative, np.float32(np.inf)).astype(np.float32)
 
 
 def earliest_safe_depth(
@@ -167,8 +176,8 @@ def earliest_safe_depth(
     if kl_tolerance is not None and "predictive_kl" in arrays:
         kl = arrays["predictive_kl"]
         unstable |= np.nan_to_num(kl, nan=0.0) > kl_tolerance
-    if margin_fraction is not None and "logit_margin" in arrays:
-        margin = arrays["logit_margin"]
+    if margin_fraction is not None and MARGIN_COLUMN in arrays:
+        margin = arrays[MARGIN_COLUMN]
         final_margin = margin[:, -1]
         unstable |= margin < margin_fraction * final_margin[:, None]
 
@@ -190,12 +199,13 @@ def replay(
         np.zeros((n_tokens, n_iter), dtype=bool)
     )
     for readout, threshold in candidate.conditions:
-        values = arrays[readout_column(readout)]
+        values = np.asarray(arrays[readout_column(readout)], dtype=np.float32)
         valid = ~np.isnan(values)
+        cutoff = np.float32(threshold)
         if readout_direction(readout) == "lt":
-            condition = (values < threshold) & valid
+            condition = (values < cutoff) & valid
         else:
-            condition = (values >= threshold) & valid
+            condition = (values >= cutoff) & valid
         hit = (hit & condition) if candidate.combine == "all" else (hit | condition)
 
     # The runtime analyzer only tests conditions once iteration >= min_steps.
@@ -229,12 +239,12 @@ def threshold_grid(
     n_quantiles: int,
 ) -> List[float]:
     """Data-driven candidate thresholds so no constants are hardcoded."""
-    values = arrays[readout_column(readout)]
+    values = np.asarray(arrays[readout_column(readout)], dtype=np.float32)
     finite = values[np.isfinite(values)]
     if finite.size == 0:
         return []
     quantiles = np.linspace(0.02, 0.98, n_quantiles)
-    return sorted({float(v) for v in np.quantile(finite, quantiles)})
+    return sorted({float(np.float32(v)) for v in np.quantile(finite, quantiles)})
 
 
 def available_readouts(arrays: Dict[str, np.ndarray]) -> List[Readout]:
@@ -459,6 +469,69 @@ def main() -> None:
         args.write_manifest.write_text(json.dumps(manifest.to_dict(), indent=2))
         print(f"wrote {args.write_manifest}")
 
+sys.path.insert(0, "benchmarks/recurrent_depth")
+JOBS = [
+    ("ouro", "gsm8k", 4,
+     Path("benchmarks/recurrent_depth/results/proxyfit_ouro/trajectories/gsm8k_vllm_fixed_matched_prefill_rho0.0_prefill4_decode4.parquet"),
+     (Readout.NATIVE_GATE, Readout.PREDICTIVE_KL, Readout.TOP1_STABILITY, Readout.MARGIN),
+     2.3),
+    ("ouro", "math", 3,
+     Path("benchmarks/recurrent_depth/results/proxyfit_ouro/trajectories/math_vllm_fixed_matched_prefill_rho0.0_prefill4_decode3.parquet"),
+     (Readout.NATIVE_GATE, Readout.PREDICTIVE_KL, Readout.TOP1_STABILITY, Readout.MARGIN),
+     2),
+    ("raven", "gsm8k", 32,
+     Path("benchmarks/recurrent_depth/results/proxyfit/trajectories/gsm8k_vllm_fixed_matched_prefill_rho0.0_prefill32_decode32.parquet"),
+     (Readout.PREDICTIVE_KL, Readout.TOP1_STABILITY, Readout.MARGIN),
+     8),
+    ("raven", "math", 12,
+     Path("benchmarks/recurrent_depth/results/proxyfit/trajectories/math_vllm_fixed_matched_prefill_rho0.0_prefill32_decode12.parquet"),
+     (Readout.PREDICTIVE_KL, Readout.TOP1_STABILITY, Readout.MARGIN),
+     7),
+]
+
+def grid(readout, values):
+    finite = np.asarray(values, dtype=np.float32)
+    finite = finite[np.isfinite(finite)]
+    if readout is Readout.TOP1_STABILITY:
+        return [float(np.float32(v)) for v in sorted(set(finite.tolist())) if v >= 1]
+    qs = np.unique(np.quantile(finite, np.linspace(0.02, 0.98, 50)))
+    return [float(np.float32(v)) for v in qs]
+
+def pick(rows, lo, hi, k=5):
+    band = [r for r in rows if lo <= r["mean_depth"] <= hi]
+    if not band:
+        return []
+    targets = np.linspace(lo, hi, k)
+    chosen, used = [], set()
+    for target in targets:
+        cand = min(band, key=lambda r: (abs(r["mean_depth"] - target), r["threshold"]))
+        key = (cand["threshold"], round(cand["mean_depth"], 6))
+        if key not in used:
+            chosen.append(cand)
+            used.add(key)
+    return chosen
+
+def analyze_jobs(jobs=JOBS):
+    for family, bench, ref, path, readouts, lower_depth_bound in jobs:
+        if not path.exists():
+            print(f"\n=== {family} {bench} decode {ref}: missing {path} ===")
+            continue
+        arrays, n_iter = to_arrays(load_trajectory([path]))
+        lo = lower_depth_bound
+        hi = 0.97 * n_iter
+        print(f"\n=== {family} {bench} ref={ref} cap={n_iter} middle60=[{lo:.2f}, {hi:.2f}] ===")
+        print(f"trajectory: {path}")
+        for readout in readouts:
+            col = readout_column(readout)
+            rows = []
+            for thr in grid(readout, arrays[col]):
+                depths = replay(arrays, Candidate(conditions=((readout, thr),), min_steps=1, patience=1), n_iter)
+                rows.append({"threshold": thr, "mean_depth": float(depths.mean())})
+            chosen = pick(rows, lo, hi, 5)
+            print(f"\n{readout.value}: {len(chosen)} thresholds")
+            for row in chosen:
+                print(f"  {readout.value}={row['threshold']:.6g}  mean_depth={row['mean_depth']:.3f}")
 
 if __name__ == "__main__":
-    main()
+    # main()
+    analyze_jobs()

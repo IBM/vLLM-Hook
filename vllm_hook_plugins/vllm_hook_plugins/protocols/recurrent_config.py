@@ -93,6 +93,7 @@ class RecurrentDepthConfig:
         """Return the explicit policy or a policy equivalent to legacy ``rho``."""
         if self.policy is not None:
             return self.policy
+        # Contraction policy (legacy, default)
         return StoppingPolicyConfig(
             enabled=self.rho > 0,
             conditions=(
@@ -156,6 +157,46 @@ def _coerce_analyzer(spec: Any, cfg: RecurrentDepthConfig) -> Any:
     if isinstance(spec, type):
         return spec(cfg)
     return spec
+
+
+def adaptive_vllm_hf_overrides(
+    architecture: str,
+    *,
+    rho: float = 0.0,
+    min_steps: int = 1,
+    capture_trajectory: Any = False,
+    compute_prediction_metrics: Any = False,
+    policy: Optional[dict] = None,
+    fixed_decode_steps: Optional[int] = None,
+    extra_overrides: Optional[dict] = None,
+    hf_overrides: Optional[dict] = None,
+) -> dict:
+    """Build ``hf_overrides`` that load an adaptive OOT recurrent executor.
+
+    ``architecture`` is the registered vLLM class name, e.g.
+    ``AdaptiveRavenForvLLM`` or ``AdaptiveOuroForvLLM``. Family step caps and
+    other checkpoint fields go in ``extra_overrides`` (``mean_recurrence``,
+    ``total_ut_steps``, …). Caller-supplied ``hf_overrides`` are copied first
+    so those protocol keys win.
+    """
+    if not isinstance(architecture, str) or not architecture.strip():
+        raise TypeError(f"architecture must be a non-empty string, got {architecture!r}")
+    overrides = dict(hf_overrides) if isinstance(hf_overrides, dict) else {}
+    if extra_overrides:
+        overrides.update(extra_overrides)
+    overrides["architectures"] = [architecture]
+    recurrent_depth: dict[str, Any] = {
+        "rho": rho,
+        "min_steps": min_steps,
+        "capture_trajectory": capture_trajectory,
+        "compute_prediction_metrics": compute_prediction_metrics,
+    }
+    if fixed_decode_steps is not None:
+        recurrent_depth["fixed_decode_steps"] = fixed_decode_steps
+    if policy is not None:
+        recurrent_depth["policy"] = policy
+    overrides["recurrent_depth"] = recurrent_depth
+    return overrides
 
 
 def build_recurrent_stack(
