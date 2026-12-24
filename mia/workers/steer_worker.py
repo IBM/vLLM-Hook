@@ -152,12 +152,13 @@ def _steer_rows(rows: "torch.Tensor", cfg: Dict, data: Dict,
         coefficient = float(cfg.get("coefficient", 0))
         return rows + coefficient * steering_vec.view(1, -1)
     if method == "adjust_rs":
-        unit_vec = steering_vec
+        norm_sq = steering_vec.float().square().sum()
+        norm_sq = torch.where(norm_sq > 0, norm_sq, 1.0)
         avg_proj = data["avg_proj"].to(rows.device, dtype=rows.dtype)
         stream = rows if hidden is None else hidden + rows
-        current_projections = torch.matmul(stream, unit_vec)
-        coeff = (avg_proj - current_projections).unsqueeze(-1)
-        return rows + coeff * unit_vec.view(1, -1)
+        current_projections = torch.matmul(stream, steering_vec)
+        coeff = ((avg_proj - current_projections) / norm_sq).to(rows.dtype).unsqueeze(-1)
+        return rows + coeff * steering_vec.view(1, -1)
     raise ValueError(f"Unknown steering method: {method}")
 
 
