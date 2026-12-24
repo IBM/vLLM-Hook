@@ -59,15 +59,17 @@ def _steer_buffer_impl(
     if residual.is_cuda:
         raise RuntimeError("MIA CUDA steering requires MIA_STEER_FUSED=1")
     vids = vec_id[:n].to(torch.long)
-    units = vec_table.index_select(0, vids).to(residual.dtype)
+    vecs = vec_table.index_select(0, vids).to(residual.dtype)
     c_add = coeff[:n].to(residual.dtype)
     stream = residual[:n] if hidden is None else hidden[:n] + residual[:n]
-    proj = (stream * units).sum(dim=-1)
+    proj = (stream * vecs).sum(dim=-1)
     avg = avg_proj.index_select(0, vids).to(residual.dtype)
-    c_adj = avg - proj
+    norm_sq = vecs.float().square().sum(dim=-1)
+    norm_sq = torch.where(norm_sq > 0, norm_sq, 1.0)
+    c_adj = ((avg - proj) / norm_sq).to(residual.dtype)
     is_adj = steer_mode[:n].to(torch.bool)
     c = torch.where(is_adj, c_adj, c_add)
-    residual[:n].add_(c.unsqueeze(-1) * units)
+    residual[:n].add_(c.unsqueeze(-1) * vecs)
     return None
 
 

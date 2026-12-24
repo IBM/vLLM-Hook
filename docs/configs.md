@@ -68,7 +68,7 @@ your worker uses are read.
 | `params.important_heads` | list of `[layer, head]` | the Q/K capture targets, both **0-based** |
 | `hookq.hookq_mode` | `all_tokens` (default) · `last_token` | which query positions to capture |
 | `hookq.capture` | `qk` (default) · `score` | `score` captures the listed heads' attention scores instead of Q/K (eager only; TP = 1) |
-| `steering.method` | `adjust_rs` (default) · `add_vector` | `add_vector` adds `coefficient × dir`; `adjust_rs` moves the projection on `dir` to `avg_proj` |
+| `steering.method` | `adjust_rs` (default) · `add_vector` | `add_vector` adds `coefficient × dir`; `adjust_rs` moves the projection `x · dir` to `avg_proj`; `dir` can have any length |
 | `steering.coefficient` | float | the `add_vector` scale |
 | `steering.optimal_layer` | int · list of ints · `"all"` | the decoder blocks to steer, **0-based** |
 | `steering.phase` | `both` (default) · `prefill` · `decode` | which passes are steered |
