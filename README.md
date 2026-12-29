@@ -327,7 +327,7 @@ Full detail: [`mia/README.md`](mia/README.md).
 
 We welcome contributions from the community! [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, where
 things go, [adding a worker or analyzer](CONTRIBUTING.md#adding-a-worker-or-analyzer), tests and what
-a PR needs. Report security issues privately as described in [SECURITY.md](SECURITY.md).
+a PR needs. Report security issues privately as described in the [security policy](https://github.com/IBM/vLLM-Hook/security/policy).
 
 ---
 

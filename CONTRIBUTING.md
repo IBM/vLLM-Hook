@@ -1,7 +1,7 @@
 # Contributing to vLLM-Hook MIA
 
 Thanks for helping. This page covers how to set up, where things go, how to test, and what a PR
-needs. For a security problem, don't open an issue: see [SECURITY.md](SECURITY.md).
+needs. For a security problem, don't open an issue: see the [security policy](https://github.com/IBM/vLLM-Hook/security/policy).
 
 ## Before you start
 
