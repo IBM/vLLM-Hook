@@ -29,7 +29,7 @@ The CPU tests and the checks run without a GPU. Anything that boots an engine ne
 
 | You are adding | Put it in | Also |
 |---|---|---|
-| An analyzer | `mia/analyzers/` | Register it with `PluginRegistry.register_analyzer` in `mia/__init__.py` ([how](README.md#adding-a-worker-or-analyzer)) |
+| An analyzer | `mia/analyzers/` | Register it with `PluginRegistry.register_analyzer` in `mia/__init__.py` ([how](#adding-a-worker-or-analyzer)) |
 | A worker | `mia/workers/` | A `worker_extension_cls` class; register it with `PluginRegistry.register_worker` in `mia/__init__.py`. New workers use forward hooks, which run in eager mode only |
 | A use case | `examples/demo_<name>.py`, `model_configs/<kind>/` | A row in [`docs/use_cases/README.md`](docs/use_cases/README.md) with your GitHub handle; a writeup in `docs/use_cases/<name>.md` if you have one |
 | A test without a GPU | `tests/unit/` | |
@@ -37,6 +37,16 @@ The CPU tests and the checks run without a GPU. Anything that boots an engine ne
 | A config key or env var | the code | Document it in [`docs/configs.md`](docs/configs.md) |
 
 Keep to the dependency direction in [`mia/README.md`](mia/README.md#dependency-direction).
+
+### Adding a worker or analyzer
+
+- **Analyzer:** a class with `__init__(hook_dir, layer_to_heads)` and
+  `analyze(analyzer_spec, run_id=None, probes=None)`; register it with
+  `PluginRegistry.register_analyzer("name", Cls)` and pass `analyzer_name="name"`.
+  `mia/analyzers/hidden_states_analyzer.py` is the smallest example.
+- **Worker:** MIA's three workers each bake their own op into the CUDA graph. A new worker class
+  installs forward hooks, which only run in eager mode: build its engine with
+  `enforce_eager=True` (`--enforce-eager`).
 
 ## Test
 
@@ -64,13 +74,16 @@ Put the results in the PR as a small table (mode, `main`, your branch), as in
 
 ## Pull requests
 
+Fork the repository, create a branch (`git checkout -b fix/short-name`), commit, push it to your fork
+and open a PR against `main`.
+
 - One topic per PR, linked to its issue (`Closes #N`).
 - Fill in the [PR template](.github/PULL_REQUEST_TEMPLATE.md), including the testing section.
 - Commit messages say what changes, in the imperative: "Compute the adjust_rs projection on
   hidden_states + residual".
 - CI must pass: lint and CPU tests.
 - New behaviour comes with a test; a bug fix comes with a test that fails without it.
-- New features come with an example or notebook.
+- New features come with documentation and an example or notebook.
 
 ### Bug fix PRs
 
