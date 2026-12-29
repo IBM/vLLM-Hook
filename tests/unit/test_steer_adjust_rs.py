@@ -102,3 +102,49 @@ def test_graph_op_without_hidden_unchanged():
                        avg_table, torch.ones(N, dtype=torch.int64))
     assert torch.allclose(_proj(res, d), torch.full((N,), 0.3), atol=1e-4)
 
+
+
+# ---- vectors that are not unit length ----------------------------------------------------
+
+@pytest.mark.parametrize("norm", [0.5, 1.0, 2.0, 30.0])
+def test_adjust_rs_reaches_avg_proj_for_any_norm(norm):
+    hidden, residual, d = _setup()
+    d = norm * d
+    eager = _steer_rows(residual, {"method": "adjust_rs"},
+                        {"dir": d, "avg_proj": torch.tensor(1.5)}, hidden=hidden)
+    graph = residual.clone()
+    vec_table, avg_table = _tables(d, 1.5)
+    ones = torch.ones(N, dtype=torch.int64)
+    _steer_buffer_impl(graph, torch.zeros(N), ones, vec_table, avg_table, ones, hidden)
+    for out in (eager, graph):
+        assert torch.allclose(_proj(hidden + out, d), torch.full((N,), 1.5), atol=1e-3)
+
+
+def test_adjust_rs_with_a_zero_vector_steers_nothing():
+    _, residual, d = _setup()
+    d = torch.zeros_like(d)
+    eager = _steer_rows(residual, {"method": "adjust_rs"},
+                        {"dir": d, "avg_proj": torch.tensor(1.5)})
+    graph = residual.clone()
+    vec_table, avg_table = _tables(d, 1.5)
+    ones = torch.ones(N, dtype=torch.int64)
+    _steer_buffer_impl(graph, torch.zeros(N), ones, vec_table, avg_table, ones)
+    assert torch.equal(eager, residual) and torch.equal(graph, residual)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton kernel needs a GPU")
+@pytest.mark.parametrize("early_exit", [False, True])
+@pytest.mark.parametrize("norm", [0.0, 0.5, 1.0, 2.0, 30.0])
+def test_triton_kernel_matches_the_cpu_op(monkeypatch, norm, early_exit):
+    from mia.core.hooks import steer_triton
+    monkeypatch.setattr(steer_triton, "_EARLY_EXIT", early_exit)
+    hidden, residual, d = _setup()
+    vec_table, avg_table = _tables(norm * d, 1.5)
+    coeff = torch.tensor([0.0, 0.0, 2.0, 2.0, 0.0, 0.0])
+    vec_id = torch.tensor([1, 1, 1, 1, 0, 0])
+    mode = torch.tensor([1, 1, 0, 0, 0, 0])               # adjust, adjust, add, add, off, off
+    cpu, gpu = residual.clone(), residual.cuda()
+    _steer_buffer_impl(cpu, coeff, vec_id, vec_table, avg_table, mode, hidden)
+    steer_triton.steer_buffer_fused(gpu, *(t.cuda() for t in (
+        coeff, vec_id, vec_table, avg_table, mode)), hidden=hidden.cuda())
+    assert torch.allclose(gpu.cpu(), cpu, atol=1e-4)

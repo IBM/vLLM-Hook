@@ -48,6 +48,7 @@ def steer_buffer_fused_kernel(
             vec_row = vec_table_ptr + vid * vec_row_stride
             if mode != 0:
                 acc = tl.zeros((BLOCK,), dtype=tl.float32)
+                sq = tl.zeros((BLOCK,), dtype=tl.float32)    
                 for off in range(0, hidden, BLOCK):
                     cols = off + tl.arange(0, BLOCK)
                     m = cols < hidden
@@ -59,9 +60,12 @@ def steer_buffer_fused_kernel(
                         r = (r + h).to(res_dtype).to(tl.float32)
                     u = tl.load(vec_row + cols, mask=m, other=0.0).to(tl.float32)
                     acc += (r * u).to(res_dtype).to(tl.float32)
+                    sq += u * u
                 proj = tl.sum(acc, axis=0).to(res_dtype).to(tl.float32)
                 avg = tl.load(avg_proj_ptr + vid).to(res_dtype).to(tl.float32)
-                c = (avg - proj).to(res_dtype).to(tl.float32)
+                norm_sq = tl.sum(sq, axis=0)
+                norm_sq = tl.where(norm_sq > 0.0, norm_sq, 1.0)
+                c = ((avg - proj) / norm_sq).to(res_dtype).to(tl.float32)
             else:
                 c = cf.to(res_dtype).to(tl.float32)
             for off in range(0, hidden, BLOCK):
@@ -78,6 +82,7 @@ def steer_buffer_fused_kernel(
     vec_row = vec_table_ptr + vid * vec_row_stride
 
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    sq = tl.zeros((BLOCK,), dtype=tl.float32)
     for off in range(0, hidden, BLOCK):
         cols = off + tl.arange(0, BLOCK)
         mask = cols < hidden
@@ -88,10 +93,13 @@ def steer_buffer_fused_kernel(
             r = (r + h).to(res_dtype).to(tl.float32)
         u = tl.load(vec_row + cols, mask=mask, other=0.0).to(tl.float32)
         acc += (r * u).to(res_dtype).to(tl.float32)
+        sq += u * u 
     proj = tl.sum(acc, axis=0).to(res_dtype).to(tl.float32)
 
     avg = tl.load(avg_proj_ptr + vid).to(res_dtype).to(tl.float32)
-    c = tl.where(mode != 0, avg - proj, cf)
+    norm_sq = tl.sum(sq, axis=0)
+    norm_sq = tl.where(norm_sq > 0.0, norm_sq, 1.0)  # a zero vector steers nothing
+    c = tl.where(mode != 0, (avg - proj) / norm_sq, cf)
     c = c.to(res_dtype).to(tl.float32)
 
     for off in range(0, hidden, BLOCK):
