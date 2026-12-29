@@ -38,7 +38,7 @@ New here? Start with the [Quickstart](#-quickstart).
 - **Model-agnostic plugin system** for vLLM engines — no model files are rewritten
   ([model compatibility](docs/configs.md#model-compatibility))  
 - **Extensible worker/analyzer abstraction**  
-  - Easy to add analyzers ([adding a worker or analyzer](#adding-a-worker-or-analyzer))  
+  - Easy to add analyzers ([adding a worker or analyzer](CONTRIBUTING.md#adding-a-worker-or-analyzer))  
 - **Introspection** of model internals  
 - **Interventions** (activation steering)  
 - **CUDA graphs by default** — capture and steering keep the engine's CUDA graphs  
@@ -327,29 +327,9 @@ Full detail: [`mia/README.md`](mia/README.md).
 
 ## 🤝 Contributing
 
-We welcome contributions from the community!  
-
-### To contribute:
-1. **Fork** this repository  
-2. **Create a branch** (`git checkout -b feature/amazing-feature`)  
-3. **Commit** your changes (`git commit -m 'Add amazing feature'`)  
-4. **Push** to your branch (`git push origin feature/amazing-feature`)  
-5. **Open a Pull Request**  
-
-### Guidelines:
-- New analyzers and workers are welcome; discuss before modifying `mia/llm.py`, `mia/core/_plugin.py`, `mia/client.py` or `mia/core/`
-- Include examples and documentation for new features  
-- New use cases must be added to [`docs/use_cases/README.md`](docs/use_cases/README.md) with the contributor's GitHub handle
-
-### Adding a worker or analyzer
-
-- **Analyzer:** a class with `__init__(hook_dir, layer_to_heads)` and
-  `analyze(analyzer_spec, run_id=None, probes=None)`; register it with
-  `PluginRegistry.register_analyzer("name", Cls)` and pass `analyzer_name="name"`.
-  `mia/analyzers/hidden_states_analyzer.py` is the smallest example.
-- **Worker:** MIA's three workers each bake their own op into the CUDA graph. A new worker class
-  installs forward hooks, which only run in eager mode: build its engine with
-  `enforce_eager=True` (`--enforce-eager`).
+We welcome contributions from the community! [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, where
+things go, [adding a worker or analyzer](CONTRIBUTING.md#adding-a-worker-or-analyzer), tests and what
+a PR needs. Report security issues privately as described in the [security policy](https://github.com/IBM/vLLM-Hook/security/policy).
 
 ---
 
