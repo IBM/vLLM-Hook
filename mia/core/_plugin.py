@@ -14,6 +14,7 @@ import importlib as _il
 import json as _json
 import logging
 import os
+import math
 import pickle
 import shutil
 import subprocess
@@ -1931,22 +1932,42 @@ def _steer_target(engine, steer_arg):
     cfg = _resolve_steer_config(steer_arg, os.environ.get("MIA_STEER_CONFIG"))
     if not isinstance(cfg, dict):
         return None
-    path, method = cfg.get("vector_path"), cfg.get("method", "adjust_rs")
     n_layers = _hs_num_layers(getattr(engine, "llm_engine", engine))
-    if not path or method not in ("add_vector", "adjust_rs") or (
-            n_layers and not _parse_steer_layers(cfg.get("optimal_layer", -1), n_layers)):
-        return None
-    return str(path), method
+    layer = cfg.get("optimal_layer", -1) 
+    try:
+        if n_layers and not _parse_steer_layers(layer, n_layers):
+            return None
+    except OverflowError:
+        raise MiaConfigurationError(f"steering optimal_layer={layer!r} is not a layer index.")
+    
+    path, method = cfg.get("vector_path"), cfg.get("method", "adjust_rs")
 
+    if method not in ("add_vector", "adjust_rs"):
+        raise MiaConfigurationError(f"steering method {method!r} is unknown, use `add_vector` or `adjust_rs`.")
+
+    if not isinstance(path, str) or not path:
+        raise MiaConfigurationError(f"steering vector_path must be a file path, got {path!r}.")
+    
+    if method == "add_vector":
+        coefficient = cfg.get("coefficient", 0.0)
+        try:
+            finite = math.isfinite(float(coefficient))
+        except (TypeError, ValueError, OverflowError):
+            finite = False
+        if not finite:
+            raise MiaConfigurationError(
+                f"steering coefficient must be a finite number, got {coefficient!r}.")
+    return path, method
 
 def _load_steer_info(path: str):
     try:
         raw = _load_steering_vector(path)
-        if "dir" not in raw:
-            raise KeyError("dir")
+        size = torch.as_tensor(raw["dir"]).to(torch.float32).numel()
+        if "avg_proj" in raw:
+            float(torch.as_tensor(raw["avg_proj"]))
     except Exception as e:  # noqa: BLE001
         return repr(e)
-    return "avg_proj" in raw
+    return size, "avg_proj" in raw
 
 
 def _steer_info(engine, path, info=None):
@@ -1960,13 +1981,21 @@ def _steer_info(engine, path, info=None):
     return info
 
 
-def _refuse_on_graph(engine, extra, pending=(), info=None, count=True):
+def _steer_hidden_size(engine) -> int | None:
+    try:
+        config = getattr(engine, "llm_engine", engine).model_config.hf_text_config
+        return int(config.hidden_size)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _refuse_bad_request(engine, extra, pending=(), info=None, count=True):
+    """Refuse a request the engine cannot serve before it is admitted."""
     if not isinstance(extra, dict) or not (extra.get("qk_capture") == "score"
                                            or extra.get("steer")):
         return None
-    if not _engine_graph(engine):
-        return None
-    if extra.get("qk_capture") == "score":
+    graph = _engine_graph(engine)
+    if graph and extra.get("qk_capture") == "score":
         raise MiaConfigurationError(
             "qk_capture='score' needs an eager engine and this one runs CUDA graphs; start it "
             "with enforce_eager=True (vllm serve: --enforce-eager).")
@@ -1979,11 +2008,17 @@ def _refuse_on_graph(engine, extra, pending=(), info=None, count=True):
         raise MiaConfigurationError(
             f"steering vector {path!r} cannot be loaded ({info}); the request would run "
             f"unsteered.")
-    if method == "adjust_rs" and not info:
+    size, has_avg_proj = info
+    hidden = _steer_hidden_size(engine)
+    if hidden and size != hidden:
+        raise MiaConfigurationError(
+            f"steering vector {path!r} has {size} values but this model's hidden size is "
+            f"{hidden}.")
+    if method == "adjust_rs" and not has_avg_proj:
         raise MiaConfigurationError(
             f"adjust_rs needs avg_proj, which steering vector {path!r} lacks; the request would "
             f"run unsteered. Use method='add_vector' or a vector saved with avg_proj.")
-    if path in _engine_attr_dict(engine, "_mia_steer_interned") or path in pending:
+    if not graph or path in _engine_attr_dict(engine, "_mia_steer_interned") or path in pending:
         return None
     if count:
         _check_steer_vmax(engine, path, pending)
@@ -2001,15 +2036,15 @@ def _check_steer_vmax(engine, path, pending=()) -> None:
             f"engine with a larger MIA_STEER_VMAX.")
 
 
-async def _refuse_on_graph_serve(engine, extra):
+async def _refuse_bad_request_serve(engine, extra):
     info = None
-    if isinstance(extra, dict) and extra.get("steer") and _engine_graph(engine):
+    if isinstance(extra, dict) and extra.get("steer"):
         target = _steer_target(engine, extra.get("steer"))
         if target is not None and target[0] not in _engine_attr_dict(engine,
                                                                      "_mia_steer_loaded"):
             info = await asyncio.get_running_loop().run_in_executor(
                 None, _load_steer_info, target[0])
-    return _refuse_on_graph(engine, extra, info=info, count=False)
+    return _refuse_bad_request(engine, extra, info=info, count=False)
 
 
 def _hold_steer(engine, path):
@@ -2075,7 +2110,7 @@ async def _patched_generate(
     save_to_disk = bool(extra.get("save_to_disk"))
     _explicit_std = bool(extra["save_to_disk"]) if "save_to_disk" in extra else None
     _refuse_unsupported_tp_request(self, extra)
-    _steer_new = await _refuse_on_graph_serve(self, extra)
+    _steer_new = await _refuse_bad_request_serve(self, extra)
     _qk_keys = _sample_keys(str(request_id), int(getattr(effective_params, "n", 1) or 1))
 
     if "save_to_disk" not in extra:
@@ -2847,7 +2882,7 @@ def _patched_llm_generate(self, prompts: Any, sampling_params: Any = None, **kwa
     _steer_new: list = []
     for _sp in params_list:
         _refuse_unsupported_tp_request(self, _sp.extra_args or {})
-        _v = _refuse_on_graph(self, _sp.extra_args or {}, _steer_new)
+        _v = _refuse_bad_request(self, _sp.extra_args or {}, _steer_new)
         if _v:
             _steer_new.append(_v)
 
